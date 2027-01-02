@@ -1,0 +1,168 @@
+#!/bin/bash
+# Software-rendered Steam client session without gamescope.
+# gamescope's exported scanout texture is not supported by lavapipe, so run the
+# client under rootful Xwayland directly on the app's Wayland compositor.
+set -u
+export HOME=${HOME:-/root}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
+export XDG_SESSION_TYPE=wayland
+export XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
+echo "== pockets-soft-session $(date)"
+echo "== runtime=$XDG_RUNTIME_DIR display=$WAYLAND_DISPLAY icd=${VK_ICD_FILENAMES:-none}"
+
+export GDK_BACKEND=x11
+export QT_QPA_PLATFORM=xcb
+export SDL_VIDEODRIVER=x11
+export SDL_VIDEO_X11_DGAMOUSE=0
+export STEAM_RUNTIME=1
+
+# Valve's CDN occasionally leaves a TLS connection hanging. winnative-steam-install
+# calls curl without timeouts, so give it bounded waits and automatic retries.
+cat > "$HOME/.curlrc" <<'EOF'
+retry = 12
+retry-delay = 2
+retry-all-errors
+connect-timeout = 30
+speed-limit = 2048
+speed-time = 25
+EOF
+
+# The native arm64 Steam client is always fetched from Valve on first use.
+winnative-steam-install || exit $?
+steam_root=$XDG_DATA_HOME/Steam
+
+# Some x86 redistributable installers hang under FEX (DirectX Jun2010 DXSETUP
+# can sit for many minutes during the first launch of a game). WinNative's
+# seeding helper records the Steam shared redistributables and VC++ runtimes
+# as already installed in the Proton templates and existing prefixes, so
+# Steam skips those install scripts. This is idempotent and also covers games
+# installed later because it rereads their install scripts.
+if command -v winnative-seed-redists >/dev/null 2>&1; then
+  winnative-seed-redists "$steam_root" || echo "== winnative-seed-redists failed" >&2
+else
+  echo "== winnative-seed-redists not found" >&2
+fi
+
+rm -rf /tmp/.X11-unix /tmp/.X0-lock
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+echo "== starting Xwayland"
+# -nolock avoids the link(2) that Xwayland uses for /tmp/.X0-lock and Android denies.
+# -geometry sets the rootful X screen size. Without it Xwayland keeps its 640x480
+# default, so Steam/CEF lays out at 640x480 and the compositor upscales that blurry,
+# stretched image to the whole panel.
+# Without a DRM node Xwayland's EGL/glamor falls back to software anyway
+# (verified with Zink over PanVK), so keep the SHM root window explicitly.
+Xwayland :0 -fullscreen -geometry "${WN_WIDTH}x${WN_HEIGHT}" -nolock -ac -nolisten tcp -noreset -shm > /tmp/xwayland.log 2>&1 &
+xwayland_pid=$!
+ready=0
+for _ in $(seq 1 150); do
+  if [ -S /tmp/.X11-unix/X0 ] && xprop -display :0 -root >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  if ! kill -0 "$xwayland_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if [ "$ready" != 1 ]; then
+  echo "== Xwayland failed to start"
+  cat /tmp/xwayland.log 2>/dev/null
+  kill "$xwayland_pid" 2>/dev/null
+  exit 1
+fi
+echo "== Xwayland ready pid=$xwayland_pid"
+echo "== Xwayland screen: $(xrandr --display :0 2>/dev/null | head -n 2 | tr '\n' ' ')"
+
+export DISPLAY=:0
+export LD_LIBRARY_PATH="$steam_root/steamrtarm64:$steam_root/steamrtarm64/panorama${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+[ -d /usr/share/guestos/fex-mesa ] && export FEX_ROOTFS=/usr/share/guestos/fex-mesa
+
+steam_prefix=()
+if [ -n "${POCKETS_STEAM_CPUS:-}" ]; then
+  steam_prefix=(taskset -c "$POCKETS_STEAM_CPUS")
+fi
+webhelper_pinner=
+if [ -n "${POCKETS_STEAM_CPUS:-}" ] && command -v taskset >/dev/null 2>&1; then
+  pin_mask=$POCKETS_STEAM_CPUS
+  (
+    while :; do
+      for pid in $(pidof steamwebhelper 2>/dev/null); do
+        taskset -acp "$pin_mask" "$pid" >/dev/null 2>&1 \
+          || taskset -cp "$pin_mask" "$pid" >/dev/null 2>&1 || true
+      done
+      sleep 1
+    done
+  ) &
+  webhelper_pinner=$!
+fi
+
+# A window manager, if present in the runtime, makes fullscreen hints work.
+wm_pid=
+if command -v xfwm4 >/dev/null 2>&1; then
+  xfwm4 --replace --compositor=off > /tmp/wm.log 2>&1 &
+  wm_pid=$!
+  echo "== window manager xfwm4 pid=$wm_pid"
+elif command -v openbox >/dev/null 2>&1; then
+  openbox > /tmp/wm.log 2>&1 &
+  wm_pid=$!
+  echo "== window manager openbox pid=$wm_pid"
+fi
+
+steam_restarts=0
+stop_request=$XDG_RUNTIME_DIR/winnative-steam-stop
+rm -f "$stop_request" "$HOME/.wn-stop-requested"
+(
+  while :; do
+    if [ -e "$stop_request" ]; then
+      rm -f "$stop_request"
+      : > "$HOME/.wn-stop-requested"
+      echo "== steam: the app asked for a clean exit"
+      "$steam_root/steamrtarm64/steam" -shutdown >/dev/null 2>&1 || true
+      break
+    fi
+    sleep 0.5
+  done
+) &
+stop_watcher=$!
+while :; do
+  "${steam_prefix[@]}" "$steam_root/steamrtarm64/steam" -gamepadui -clientbeta publicbeta \
+    -noverifyfiles \
+    -no-cef-sandbox -cef-ozone-platform=x11 \
+    -cef-force-gpu -cef-use-vulkan \
+    -cef-disable-xcomposite-workaround -cef-force-opaque-backgrounds "$@"
+  rc=$?
+  echo "== steam exited rc=$rc"
+  if [ -f "$HOME/.wn-stop-requested" ]; then
+    rm -f "$HOME/.wn-stop-requested"
+    break
+  fi
+  # 42 is Steam's request to restart after it has updated itself.
+  [ "$rc" -eq 42 ] || break
+  steam_restarts=$((steam_restarts + 1))
+  [ "$steam_restarts" -lt 3 ] || break
+  set --
+done
+if [ -n "$wm_pid" ]; then
+  kill "$wm_pid" 2>/dev/null
+  wait "$wm_pid" 2>/dev/null
+fi
+if [ -n "$webhelper_pinner" ]; then
+  kill "$webhelper_pinner" 2>/dev/null
+  wait "$webhelper_pinner" 2>/dev/null
+fi
+kill "$stop_watcher" 2>/dev/null
+wait "$stop_watcher" 2>/dev/null
+rm -f "$stop_request"
+echo "== Xwayland log tail"
+tail -n 20 /tmp/xwayland.log 2>/dev/null
+kill "$xwayland_pid" 2>/dev/null
+wait "$xwayland_pid" 2>/dev/null
+exit "$rc"

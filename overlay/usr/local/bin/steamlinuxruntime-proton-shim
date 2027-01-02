@@ -1,0 +1,39 @@
+#!/usr/bin/python3
+# WINNATIVE_STOCK_PROTON_SHIM v1
+"""Bypass Steam Linux Runtime's bwrap for stock ARM64 Proton tools.
+
+Steam wraps Proton tools that require SteamLinuxRuntime_4-arm64 in this entry
+point. pressure-vessel cannot create namespaces inside proot, so the stock
+Proton entries fail before Proton starts. For a `proton` command, use
+WinNative's direct ARM64 Proton launcher with the same arguments instead.
+Everything else is passed to the original Steam Linux Runtime entry point.
+"""
+import os
+import sys
+
+
+def main():
+    args = sys.argv[1:]
+    command = None
+    for index, arg in enumerate(args):
+        if arg == "--":
+            command = args[index + 1:]
+            break
+    if not command:
+        index = 0
+        while index < len(args) and args[index].startswith("-"):
+            if args[index] in ("--verb", "--suite", "--deploy") and index + 1 < len(args):
+                index += 2
+            else:
+                index += 1
+        command = args[index:]
+    here = os.path.dirname(os.path.realpath(__file__))
+    if command and os.path.basename(command[0]) == "proton":
+        launcher = "/usr/local/bin/winnative-proton-launch"
+        sys.stderr.write("winnative-stock-proton: direct launch of %s\n" % command[0])
+        os.execv(launcher, [launcher] + command)
+    original = os.path.join(here, "_v2-entry-point.winnative-original")
+    os.execv(original, [original] + args)
+
+
+main()
