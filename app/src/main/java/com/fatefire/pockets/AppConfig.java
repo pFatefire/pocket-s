@@ -3,10 +3,10 @@ package com.fatefire.pockets;
 final class AppConfig {
     static final String TAG = "PocketS";
     static final String VERSION = "0.1.0-beta";
-    static final int VERSION_CODE = 103;
+    static final int VERSION_CODE = 104;
 
     static final String RUNTIME_ARCHIVE_URL =
-            "https://github.com/pFatefire/pocket-s/releases/download/runtime-202609201900/linuxfs.tar.zst";
+            "https://github.com/pFatefire/pocket-s/releases/download/0.1.0-beta/linuxfs.tar.zst";
     static final String RUNTIME_ARCHIVE_SHA256 =
             "95a8084480af7a7e837ec20ec3edc4b04d5e1394c29aee74dc296a961a0ad1d8";
     static final long RUNTIME_ARCHIVE_SIZE = 1_046_711_584L;
